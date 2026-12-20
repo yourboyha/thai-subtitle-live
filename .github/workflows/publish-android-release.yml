@@ -1,0 +1,90 @@
+name: Publish signed Android release
+
+on:
+  push:
+    branches:
+      - 'release-staging/**'
+    paths:
+      - 'release-staging/update.json'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'yourboyha/thai-subtitle-live'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out release staging branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reassemble and verify the signed APK
+        id: verify
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, shutil
+          src = pathlib.Path('release-staging')
+          manifest = json.loads((src / 'update.json').read_text(encoding='utf-8'))
+          tag = manifest['tag']
+          assert manifest['schema'] == 1
+          assert manifest['packageName'] == 'com.warinice.thaisubtitlelive'
+          assert re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag)
+          assert manifest['versionName'] == tag[1:]
+          assert os.environ['GITHUB_REF'] == 'refs/heads/release-staging/' + tag
+          assert type(manifest['versionCode']) is int and manifest['versionCode'] > 0
+          assert re.fullmatch(r'ThaiSubtitleLive_Android_[A-Za-z0-9._-]+\.apk', manifest['apk'])
+          assert re.fullmatch(r'[a-f0-9]{64}', manifest['sha256'])
+          assert 0 < manifest['size'] <= 180 * 1024 * 1024
+          dst = pathlib.Path(os.environ['RUNNER_TEMP']) / 'android-release'
+          dst.mkdir()
+          parts = sorted((src / 'parts').glob('*.bin'))
+          assert parts and [p.name for p in parts] == [f'{i:04d}.bin' for i in range(len(parts))]
+          digest = hashlib.sha256()
+          size = 0
+          with (dst / manifest['apk']).open('wb') as out:
+              for part in parts:
+                  with part.open('rb') as f:
+                      for block in iter(lambda: f.read(65536), b''):
+                          size += len(block)
+                          assert size <= manifest['size']
+                          digest.update(block)
+                          out.write(block)
+          assert size == manifest['size'], 'APK size mismatch'
+          assert digest.hexdigest() == manifest['sha256'], 'APK SHA-256 mismatch'
+          shutil.copyfile(src / 'update.json', dst / 'update.json')
+          print('Verified APK SHA-256:', digest.hexdigest())
+          PY
+      - name: Publish release with both verified assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/android-release"
+          tag="$(jq -r .tag update.json)"
+          apk="$(jq -r .apk update.json)"
+          notes="$(jq -r .notes update.json)"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite."
+            exit 1
+          fi
+          gh release create "$tag" "$apk" update.json --repo "$GITHUB_REPOSITORY" --target main --title "Thai Subtitle Live ${tag#v}" --notes "$notes" --latest
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY"
+      - name: Remove temporary staging branch after publication
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          ref="${GITHUB_REF#refs/}"
+          case "$ref" in
+            heads/release-staging/v*) gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/$ref" ;;
+          esac
